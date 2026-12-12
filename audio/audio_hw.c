@@ -2555,6 +2555,11 @@ static int adev_init_check(const struct audio_hw_device *dev)
  *                                      (optional, 1)
  *   "voice volume atten range db"      the gain of the lowest volume below
  *                                      the highest, for these controls
+ *   "voice volume atten coarse ctl"    a control in larger steps on the same
+ *                                      path, which takes what the range asks
+ *                                      for beyond the reach of the first of
+ *                                      the controls above (optional)
+ *   "voice volume atten coarse step db"  dB in a step of that control
  *   "voice mute ctl"         the switch muting the microphone of calls
  * The volume Android gives (0 to 1) maps linearly onto the dB range, from
  * the gains the controls had when the call started, which they get back
@@ -2613,10 +2618,29 @@ static unsigned int voice_set_gains_l(struct audio_device *adev, const char *ctl
     return n;
 }
 
+/*
+ * The steps the first control of a list can go down from its saved gain,
+ * which is in adev->voice_gain[n] once saved.
+ */
+static int voice_gain_room_l(struct audio_device *adev, const char *ctls, unsigned int n)
+{
+    struct mixer *mixer = get_mixer(adev->cm);
+    struct mixer_ctl *ctl;
+    char buf[256], *save;
+    int val;
+
+    strlcpy(buf, ctls, sizeof(buf));
+    ctl = mixer_get_ctl_by_name(mixer, strtok_r(buf, ",", &save));
+    if (!ctl || n >= ARRAY_SIZE(adev->voice_gain))
+        return 0;
+    val = adev->voice_gain_saved ? adev->voice_gain[n] : mixer_ctl_get_value(ctl, 0);
+    return val - mixer_ctl_get_range_min(ctl);
+}
+
 static void voice_set_volume_l(struct audio_device *adev, float volume)
 {
-    const char *ctls = NULL, *atten_ctls = NULL;
-    int max_db = 0, range_db = 0, atten_range_db = 0, atten_steps = 1;
+    const char *ctls = NULL, *atten_ctls = NULL, *coarse_ctl = NULL;
+    int max_db = 0, range_db = 0, atten_range_db = 0, atten_steps = 1, coarse_db = 0;
     bool restore = volume < 0.0f;
     bool gain, atten;
     unsigned int n = 0;
@@ -2634,6 +2658,10 @@ static void voice_set_volume_l(struct audio_device *adev, float volume)
     get_stream_constant_int32(adev->global_stream, "voice volume max db", &max_db);
     get_stream_constant_int32(adev->global_stream, "voice volume atten steps per db",
                               &atten_steps);
+    get_stream_constant_string(adev->global_stream, "voice volume atten coarse ctl",
+                               &coarse_ctl);
+    get_stream_constant_int32(adev->global_stream, "voice volume atten coarse step db",
+                              &coarse_db);
 
     if (restore && !adev->voice_gain_saved)
         return;
@@ -2644,9 +2672,25 @@ static void voice_set_volume_l(struct audio_device *adev, float volume)
         n = voice_set_gains_l(adev, ctls, restore,
                               max_db - (int)lroundf((1.0f - volume) * range_db), n);
     /* Never above the gain outside calls, whatever the config says */
-    if (atten && atten_range_db > 0 && atten_steps > 0)
-        voice_set_gains_l(adev, atten_ctls, restore,
-                          -(int)lroundf((1.0f - volume) * atten_range_db * atten_steps), n);
+    if (atten && atten_range_db > 0 && atten_steps > 0) {
+        float db = (1.0f - volume) * atten_range_db;
+        int coarse = 0;
+
+        if (!coarse_ctl || coarse_db <= 0) {
+            coarse_ctl = NULL;
+        } else if (!restore) {
+            float room = (float)voice_gain_room_l(adev, atten_ctls, n) / atten_steps;
+
+            if (db > room)
+                coarse = (int)ceilf((db - room) / coarse_db - 0.01f);
+            db -= coarse * coarse_db;
+            if (db < 0.0f)
+                db = 0.0f;
+        }
+        n = voice_set_gains_l(adev, atten_ctls, restore, -(int)lroundf(db * atten_steps), n);
+        if (coarse_ctl)
+            voice_set_gains_l(adev, coarse_ctl, restore, -coarse, n);
+    }
     adev->voice_gain_saved = !restore;
 }
 
